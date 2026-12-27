@@ -12,6 +12,7 @@ const http = require('http');
 const https = require('https');
 const fs = require('fs');
 const path = require('path');
+const { styleViaBundle } = require('./via-mirror');
 
 const WEB_ROOT = path.join(__dirname, '..', 'web');
 const REMOTE_ORIGIN = 'https://via.toqmk.com';
@@ -111,7 +112,9 @@ function sendFile(res, filePath, status = 200) {
       'Content-Type': MIME[path.extname(filePath).toLowerCase()] || 'application/octet-stream',
       'Cache-Control': 'no-cache',
     });
-    res.end(data);
+    const bundle = path.dirname(filePath) === path.join(WEB_ROOT, 'assets') &&
+      /^index-[\w-]+\.js$/.test(path.basename(filePath));
+    res.end(bundle ? styleViaBundle(data.toString('utf8')) : data);
   });
 }
 
@@ -208,15 +211,15 @@ function startServer() {
 
 /* ------------------------------------------------------------ WebHID */
 function isTargetDevice(d) {
-  return d.vendorId === TARGET_VID;
+  return d.vendorId === TARGET_VID && TARGET_PIDS.includes(d.productId);
 }
 
 function pickDevice(deviceList) {
   if (!deviceList || deviceList.length === 0) return undefined;
-  // 优先 QMK Raw HID（usage page 0xFF60 / usage 0x61）
+  const isRawHid = (d) => d.usagePage === 0xff60 && d.usage === 0x61;
   return (
-    deviceList.find((d) => d.usagePage === 0xff60 && d.usage === 0x61) ||
-    deviceList.find((d) => isTargetDevice(d) && d.vendorId === TARGET_VID && TARGET_PIDS.includes(d.productId)) ||
+    deviceList.find((d) => isTargetDevice(d) && isRawHid(d)) ||
+    deviceList.find(isRawHid) ||
     deviceList.find(isTargetDevice) ||
     deviceList[0]
   );
@@ -262,6 +265,8 @@ function setupHidHandlers(ses) {
 
 /* 判断页面当前状态：还在找设备 / 已经连上 */
 const HEALTH_JS = `(() => {
+  const loading = document.querySelector('[data-tid="loading-message"]');
+  if (loading?.dataset.nutSearching === 'true') return "searching";
   const t = document.body.innerText || "";
   if (/搜索设备|Searching for device/i.test(t)) return "searching";
   if (/键盘测试|分层|层\\s*0|Key Tester/i.test(t)) return "ok";
@@ -275,28 +280,39 @@ const HEALTH_JS = `(() => {
  */
 function watchDevice(win) {
   let reloaded = 0;
+  let checking = false;
   let timer = null;
   const tick = async () => {
     if (!win || win.isDestroyed()) {
       clearInterval(timer);
       return;
     }
-    let state = 'unknown';
+    const page = win.webContents.getURL();
+    if (checking || !page || new URL(page).pathname === '/lighting.html') return;
+    checking = true;
+    let state;
     try {
       state = await win.webContents.executeJavaScript(HEALTH_JS, true);
     } catch (_) {
       return; // 页面正在跳转，下一次再看
+    } finally {
+      checking = false;
     }
+    if (win.isDestroyed() || page !== win.webContents.getURL()) return;
     if (state === 'ok') {
       clearInterval(timer);
       log('设备已连接，看门狗退出');
       return;
     }
-    if (state === 'searching' && reloaded < 8) {
-      reloaded += 1;
-      log(`未找到设备，第 ${reloaded} 次重试`);
-      win.webContents.reload();
+    if (state !== 'searching') return;
+    if (reloaded === 8) {
+      clearInterval(timer);
+      log('未找到设备，等待手动重试');
+      return;
     }
+    reloaded += 1;
+    log(`未找到设备，第 ${reloaded} 次重试`);
+    win.webContents.reload();
   };
   timer = setInterval(tick, 2500);
   win.on('closed', () => clearInterval(timer));
@@ -324,7 +340,7 @@ async function createWindow() {
     minWidth: 940,
     minHeight: 640,
     show: false,
-    backgroundColor: '#1c1c1c',
+    backgroundColor: '#08090a',
     title: 'NUT65 驱动',
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
@@ -399,7 +415,7 @@ function showHelp() {
     detail: [
       '1. 一直显示「搜索设备…」：程序会自动重试 8 次；仍不行就拔插一次 USB。',
       '2. 键盘图上是空的、没有键位文字：先按一下键盘任意键唤醒，再按 F5 重新读取。',
-      '3. 改完键位要按「保存」才会写进键盘。',
+      '3. VIA 改键时会直接向键盘写入。需要备份时，在「保存/加载」中导出布局文件。',
       '4. 无线（蓝牙/2.4G）模式下改不了键，要插 USB 并 Fn+T 切有线。',
       '5. 别同时开 VIA、OpenRGB、SignalRGB，会抢同一个 HID 通道导致灯效冲突。',
       '6. 日志：帮助 → 打开日志目录。',

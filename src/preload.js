@@ -1,81 +1,85 @@
-/**
- * 桌面版精简脚本（预加载）
- * 网页版里给玩家引流的东西（ICP 备案号、第三方查询、跳到屏幕修改网站等）在桌面端没用，直接隐藏。
- * 只动显示，不改任何功能逻辑。
- */
-const HIDE_PATTERNS = [/ICP备/, /公安备案/, /第三方键盘支持查询/, /跳转到屏幕修改网站/];
-const HIDE_BUTTON_PATTERNS = [/^HOME$/];
+'use strict';
 
-/**
- * 用一条 CSS 规则把备案号连同它的容器一起干掉。
- * 比 JS 改 style 稳：React 重绘出来的新节点也会被这条规则命中，不会闪。
- */
-function injectCleanCss() {
-  if (document.getElementById('nut-clean-style')) return;
-  const st = document.createElement('style');
-  st.id = 'nut-clean-style';
-  st.textContent = [
-    'a[href*="beian.miit.gov.cn"]{display:none !important}',
-    'center:has(a[href*="beian.miit.gov.cn"]){display:none !important}',
-  ].join('');
-  (document.head || document.documentElement).appendChild(st);
+const HIDE_PATTERNS = [/ICP备/, /公安备案/, /第三方键盘支持查询/, /跳转到屏幕修改网站/];
+const MENU_PAGES = [['/', '改键', 'Ctrl+1'], ['/lighting.html', '灯效', 'Ctrl+2']];
+
+function mountNavigation() {
+  const bar = document.createElement('header');
+  bar.className = 'nut-bar';
+  bar.innerHTML = '<div class="nut-bar-inner">' +
+    '<div class="nut-brand"><span class="nut-mark" aria-hidden="true"></span>NUT65</div>' +
+    '<nav class="nut-nav" aria-label="工作区"></nav></div>';
+
+  const nav = bar.querySelector('nav');
+  for (const [path, label, shortcut] of MENU_PAGES) {
+    const link = document.createElement('a');
+    link.href = path;
+    link.textContent = label;
+    link.title = shortcut;
+    if (path === '/') link.setAttribute('aria-current', 'page');
+    nav.append(link);
+  }
+  document.body.prepend(bar);
 }
 
-function sweep() {
-  injectCleanCss();
-  const nodes = document.querySelectorAll('a, span, div, p, button, center, footer');
-  nodes.forEach((el) => {
-    // 只看"叶子"元素，避免把整个页面容器干掉
-    if (el.children.length > 2) return;
-    const text = (el.textContent || '').trim();
-    if (!text || text.length > 40) return;
-    const hit =
-      HIDE_PATTERNS.some((re) => re.test(text)) || HIDE_BUTTON_PATTERNS.some((re) => re.test(text));
-    if (!hit || el.style.display === 'none') return;
-    el.style.display = 'none';
-    // 备案号这类通常被包在一个 <center> 里，连父级一起收掉，免得 React 重绘又冒出来
-    const p = el.parentElement;
-    if (p && (p.tagName === 'CENTER' || p.tagName === 'FOOTER') && p.children.length <= 2) {
-      p.style.display = 'none';
+function cleanText(element) {
+  if (!element || element.children.length > 2) return;
+  const text = element.textContent.trim();
+  if (text.length > 40) return;
+  const homeLink = element.matches('a[href^="http"]') && /^HOME$/i.test(text);
+  element.toggleAttribute('data-nut-hidden', homeLink || HIDE_PATTERNS.some(pattern => pattern.test(text)));
+}
+
+function cleanAddedContent(records) {
+  const selector = 'a, span, div, p, button, center, footer';
+  for (const {target, addedNodes} of records) {
+    const parent = target.nodeType === Node.TEXT_NODE ? target.parentElement : target;
+    if (parent?.matches(selector)) cleanText(parent);
+    for (const node of addedNodes) {
+      if (node.nodeType !== Node.ELEMENT_NODE) continue;
+      if (node.matches(selector)) cleanText(node);
+      node.querySelectorAll(selector).forEach(cleanText);
     }
-  });
+  }
+}
+
+function updateSearchHelp() {
+  const searching = document.querySelector('[data-nut-searching="true"]');
+  const existing = document.querySelector('.nut-search-help');
+  if (!searching) {
+    existing?.remove();
+    return;
+  }
+  if (existing?.previousElementSibling === searching) return;
+  existing?.remove();
+
+  const help = document.createElement('div');
+  help.className = 'nut-search-help';
+  help.innerHTML = '<span>请确认 USB 已连接，并按 Fn+T 切到有线模式。</span><button type="button">重新搜索</button>';
+  help.querySelector('button').addEventListener('click', () => location.reload());
+  searching.after(help);
 }
 
 window.addEventListener('DOMContentLoaded', () => {
-  sweep();
-  // 界面是 SPA，切标签/设备轮询都会重绘，频率给高一点才不会闪出来
-  setInterval(sweep, 400);
-  addLightingButton();
+  if (location.hostname !== '127.0.0.1' || location.pathname === '/lighting.html') return;
+  document.documentElement.setAttribute('data-nut-via', '');
+  const stylesheet = document.createElement('link');
+  stylesheet.rel = 'stylesheet';
+  stylesheet.href = '/desktop.css';
+  document.head.append(stylesheet);
+
+  mountNavigation();
+  const root = document.getElementById('root');
+  if (!root) return;
+
+  cleanAddedContent([{target: root, addedNodes: [root]}]);
+  updateSearchHelp();
+  const observer = new MutationObserver(records => {
+    cleanAddedContent(records);
+    updateSearchHelp();
+  });
+  observer.observe(root, {
+    childList: true, characterData: true, subtree: true,
+    attributes: true, attributeFilter: ['data-nut-searching'],
+  });
 });
-
-/** 在 VIA 页面右下角挂一个「灯效」入口（灯效页自己不加） */
-function addLightingButton() {
-  if (location.pathname.indexOf('/lighting') === 0) return;
-  if (document.getElementById('nut-lighting-entry')) return;
-
-  const btn = document.createElement('div');
-  btn.id = 'nut-lighting-entry';
-  btn.textContent = '◐ 灯效';
-  Object.assign(btn.style, {
-    position: 'fixed',
-    right: '18px',
-    bottom: '18px',
-    zIndex: 99999,
-    padding: '9px 16px',
-    borderRadius: '22px',
-    background: '#e8c4b8',
-    color: '#20201e',
-    fontFamily: '"Microsoft YaHei", "Segoe UI", sans-serif',
-    fontSize: '13px',
-    fontWeight: '600',
-    cursor: 'pointer',
-    boxShadow: '0 6px 18px rgba(0,0,0,.45)',
-    userSelect: 'none',
-  });
-  btn.title = '打开灯效控制（逐键上色）';
-  btn.addEventListener('click', () => {
-    location.href = '/lighting.html';
-  });
-  document.body.appendChild(btn);
-}
-
